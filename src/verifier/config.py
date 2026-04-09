@@ -11,8 +11,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 
 # API
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "").strip()
-CLAUDE_MODEL = os.getenv("CLAUDE_MODEL", "claude-haiku-4-5-20251001")
-CLAUDE_MODEL_LIGHT = CLAUDE_MODEL  # 동일 모델 사용
+CLAUDE_MODEL = os.getenv("CLAUDE_MODEL", "claude-haiku-4-5-20251001")  # 추출/분류용
+CLAUDE_MODEL_VERIFY = os.getenv("CLAUDE_MODEL_VERIFY", "claude-sonnet-4-6")  # 검증용 (환경변수로 opus 선택 가능)
 
 # DB
 DATABASE_PATH = Path(os.getenv("DATABASE_PATH", str(PROJECT_ROOT / "data" / "verification.db")))
@@ -34,7 +34,10 @@ EXTRACT_MAX_TOKENS = 4096
 CLASSIFY_MAX_TOKENS = 4096
 VERIFY_MAX_TOKENS = 2048
 
-# 비용 추적 (USD per 1M tokens, Haiku 기준)
-COST_INPUT_PER_M = 0.80
-COST_OUTPUT_PER_M = 4.0
-COST_WEB_SEARCH = 0.0  # web_search 미사용
+# 비용 추적 (USD per 1M tokens)
+COST_INPUT_PER_M_HAIKU = 0.80
+COST_OUTPUT_PER_M_HAIKU = 4.0
+COST_INPUT_PER_M_SONNET = 3.0
+COST_OUTPUT_PER_M_SONNET = 15.0
+COST_INPUT_PER_M_OPUS = 15.0
+COST_OUTPUT_PER_M_OPUS = 75.0
