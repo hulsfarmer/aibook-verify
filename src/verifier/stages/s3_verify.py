@@ -1,38 +1,36 @@
-"""3단계: 외부 검증 — 무료 도서 API 우선, web_search 보조"""
+"""3단계: 외부 검증 — 도서 API + LLM 지식으로 검증 (web_search 미사용)"""
 
 import json
 import logging
 import re
-from anthropic import Anthropic
+import time
+from anthropic import Anthropic, RateLimitError
 from verifier.config import (
     ANTHROPIC_API_KEY, CLAUDE_MODEL, LLM_TEMPERATURE,
-    VERIFY_MAX_TOKENS, COST_INPUT_PER_M, COST_OUTPUT_PER_M, COST_WEB_SEARCH,
+    VERIFY_MAX_TOKENS, COST_INPUT_PER_M, COST_OUTPUT_PER_M,
 )
 from verifier.models import ClassifiedClaim, VerifiedClaim
-from verifier.prompts.verify import SYSTEM, USER_TEMPLATE
 from verifier.stages.book_apis import verify_with_books
 
 logger = logging.getLogger(__name__)
 client = Anthropic(api_key=ANTHROPIC_API_KEY)
 
-WEB_SEARCH_TOOL = {
-    "type": "web_search_20250305",
-    "name": "web_search",
-    "max_uses": 5,
-}
+VERIFY_SYSTEM = """당신은 팩트 체커입니다. 주장의 사실 여부를 판단합니다.
 
-# 도서 API에서 찾은 증거를 LLM이 판단하는 프롬프트
-JUDGE_SYSTEM = "당신은 팩트 체커입니다. 주어진 증거를 바탕으로 주장의 사실 여부를 판단합니다."
+중요한 원칙:
+- 당신이 확실히 아는 사실만 "verified" 또는 "contradicted"로 판정하세요.
+- 확실하지 않으면 "insufficient"로 판정하세요.
+- "contradicted"는 명백히 틀린 경우에만 사용하세요.
+- 도서 검색 결과가 제공되면 참고하되, 당신의 지식도 함께 사용하세요."""
 
-JUDGE_TEMPLATE = """다음 주장과 도서 검색으로 찾은 증거를 비교하여 판정하세요.
+VERIFY_TEMPLATE = """다음 주장을 검증하세요.
 
 주장: "{claim_text}"
 맥락: "{context_snippet}"
+{source_line}
+{book_evidence_section}
 
-도서 검색 결과:
-{book_evidence}
-
-위 증거를 바탕으로 판정하세요. 증거가 불충분하면 "insufficient"로 판정하세요.
+당신의 지식과 위 정보를 종합하여 판정하세요.
 
 응답 형식 (JSON만):
 {{
@@ -43,39 +41,7 @@ JUDGE_TEMPLATE = """다음 주장과 도서 검색으로 찾은 증거를 비교
 }}"""
 
 
-def _calc_cost(response) -> float:
-    """API 응답에서 비용 계산"""
-    usage = response.usage
-    input_cost = (usage.input_tokens / 1_000_000) * COST_INPUT_PER_M
-    output_cost = (usage.output_tokens / 1_000_000) * COST_OUTPUT_PER_M
-    search_count = sum(1 for b in response.content if b.type == "server_tool_use")
-    return input_cost + output_cost + (search_count * COST_WEB_SEARCH)
-
-
-def _extract_json_from_response(response) -> dict:
-    """응답에서 최종 JSON 추출"""
-    for block in reversed(response.content):
-        if block.type == "text":
-            raw = block.text.strip()
-            if "```" in raw:
-                match = re.search(r'```(?:json)?\s*\n?(.*?)\n?```', raw, re.DOTALL)
-                if match:
-                    raw = match.group(1)
-            match = re.search(r'\{[^{}]*"verdict"[^{}]*\}', raw, re.DOTALL)
-            if match:
-                try:
-                    return json.loads(match.group(0))
-                except json.JSONDecodeError:
-                    pass
-            try:
-                return json.loads(raw)
-            except json.JSONDecodeError:
-                continue
-    return {}
-
-
-def _parse_json_text(text: str) -> dict:
-    """텍스트에서 JSON 추출"""
+def _parse_json(text: str) -> dict:
     raw = text.strip()
     if "```" in raw:
         match = re.search(r'```(?:json)?\s*\n?(.*?)\n?```', raw, re.DOTALL)
@@ -93,95 +59,60 @@ def _parse_json_text(text: str) -> dict:
     return {}
 
 
-def verify_with_books_and_llm(claim: ClassifiedClaim) -> VerifiedClaim | None:
-    """1차: 무료 도서 API로 증거 수집 → LLM이 판정. 증거 부족 시 None 반환."""
+def verify_single_claim(claim: ClassifiedClaim) -> VerifiedClaim:
+    """단일 주장 검증: 도서 API 증거 + LLM 지식"""
+    # 도서 API로 증거 수집 (무료)
     book_result = verify_with_books(claim.claim_text, claim.source_mentioned)
 
-    if not book_result["found"]:
-        logger.debug(f"  도서 API: 관련 정보 없음")
-        return None
-
-    # LLM에게 도서 증거로 판정 요청 (web_search 없이, 저렴한 호출)
-    prompt = JUDGE_TEMPLATE.format(
-        claim_text=claim.claim_text,
-        context_snippet=claim.context_snippet,
-        book_evidence=book_result["evidence"],
-    )
-
-    try:
-        response = client.messages.create(
-            model=CLAUDE_MODEL,
-            max_tokens=512,
-            temperature=LLM_TEMPERATURE,
-            system=JUDGE_SYSTEM,
-            messages=[{"role": "user", "content": prompt}],
-        )
-
-        cost = (response.usage.input_tokens / 1_000_000) * COST_INPUT_PER_M + \
-               (response.usage.output_tokens / 1_000_000) * COST_OUTPUT_PER_M
-
-        result = _parse_json_text(response.content[0].text)
-        verdict = result.get("verdict", "insufficient")
-
-        if verdict == "insufficient":
-            # 도서 증거로 판단 불가 → web_search 필요
-            logger.debug(f"  도서 API: 증거 부족, web_search로 전환")
-            return None
-
-        return VerifiedClaim(
-            **claim.model_dump(),
-            verdict=verdict,
-            confidence=min(max(result.get("confidence", 0.5), 0.0), 1.0),
-            evidence_summary=result.get("evidence_summary", ""),
-            search_queries_used=book_result["search_queries"],
-            sources_found=book_result["sources"],
-            cost_usd=cost,
-        )
-
-    except Exception as e:
-        logger.warning(f"  도서 API 판정 실패: {e}")
-        return None
-
-
-def verify_with_websearch(claim: ClassifiedClaim) -> VerifiedClaim:
-    """2차: web_search로 검증 (기존 방식)"""
     source_line = f'출처: "{claim.source_mentioned}"' if claim.source_mentioned else ""
-    prompt = USER_TEMPLATE.format(
+    if book_result["found"]:
+        book_section = f"도서 검색 결과:\n{book_result['evidence']}"
+    else:
+        book_section = "도서 검색 결과: 관련 정보 없음. 당신의 지식만으로 판단하세요."
+
+    prompt = VERIFY_TEMPLATE.format(
         claim_text=claim.claim_text,
         context_snippet=claim.context_snippet,
         source_line=source_line,
+        book_evidence_section=book_section,
     )
 
     for attempt in range(3):
         try:
             response = client.messages.create(
                 model=CLAUDE_MODEL,
-                max_tokens=VERIFY_MAX_TOKENS,
+                max_tokens=512,
                 temperature=LLM_TEMPERATURE,
-                system=SYSTEM,
-                tools=[WEB_SEARCH_TOOL],
+                system=VERIFY_SYSTEM,
                 messages=[{"role": "user", "content": prompt}],
             )
 
-            result = _extract_json_from_response(response)
-            cost = _calc_cost(response)
+            cost = (response.usage.input_tokens / 1_000_000) * COST_INPUT_PER_M + \
+                   (response.usage.output_tokens / 1_000_000) * COST_OUTPUT_PER_M
 
+            result = _parse_json(response.content[0].text)
             verdict = result.get("verdict", "insufficient")
             if verdict not in ("verified", "contradicted", "insufficient"):
                 verdict = "insufficient"
+
+            sources = book_result["sources"] if book_result["found"] else []
 
             return VerifiedClaim(
                 **claim.model_dump(),
                 verdict=verdict,
                 confidence=min(max(result.get("confidence", 0.5), 0.0), 1.0),
                 evidence_summary=result.get("evidence_summary", ""),
-                search_queries_used=result.get("search_queries", []),
-                sources_found=result.get("sources", []),
+                search_queries_used=book_result.get("search_queries", []),
+                sources_found=sources,
                 cost_usd=cost,
             )
 
+        except RateLimitError:
+            wait = 30 * (attempt + 1)
+            logger.warning(f"Rate limit, {wait}초 대기 (시도 {attempt + 1}/3)")
+            time.sleep(wait)
         except Exception as e:
-            logger.error(f"web_search 검증 실패 (시도 {attempt + 1}/3): {e}")
+            logger.error(f"검증 실패 (시도 {attempt + 1}/3): {e}")
             if attempt == 2:
                 return VerifiedClaim(
                     **claim.model_dump(),
@@ -194,43 +125,24 @@ def verify_with_websearch(claim: ClassifiedClaim) -> VerifiedClaim:
     return VerifiedClaim(**claim.model_dump(), verdict="insufficient")
 
 
-def verify_single_claim(claim: ClassifiedClaim) -> VerifiedClaim:
-    """단일 주장 검증: 무료 API 우선 → web_search fallback"""
-    # 1차: Google Books + Open Library (무료)
-    result = verify_with_books_and_llm(claim)
-    if result:
-        logger.info(f"    → [도서API] {result.verdict} (${result.cost_usd:.4f})")
-        return result
-
-    # 2차: web_search (유료)
-    logger.info(f"    → [web_search 전환]")
-    result = verify_with_websearch(claim)
-    logger.info(f"    → [web_search] {result.verdict} (${result.cost_usd:.4f})")
-    return result
-
-
 def verify_all_claims(claims: list[ClassifiedClaim]) -> list[VerifiedClaim]:
-    """검증 가능한 주장만 필터링하여 검증 (메인 진입점)"""
+    """검증 가능한 주장만 필터링하여 검증"""
     verified = []
     to_verify = [c for c in claims if c.verifiable and c.priority in ("high", "medium")]
     skip = [c for c in claims if not c.verifiable or c.priority == "low"]
 
     logger.info(f"검증 대상: {len(to_verify)}개, 건너뜀: {len(skip)}개")
 
-    book_hits = 0
-    web_hits = 0
-
     for i, claim in enumerate(to_verify):
         logger.info(f"  [{i + 1}/{len(to_verify)}] {claim.claim_text[:50]}...")
         result = verify_single_claim(claim)
         verified.append(result)
+        logger.info(f"    → {result.verdict} (신뢰도: {result.confidence:.2f}, ${result.cost_usd:.4f})")
 
-        if result.sources_found and any("google" in s or "archive" in s for s in result.sources_found):
-            book_hits += 1
-        else:
-            web_hits += 1
+        # Rate limit 방지
+        if i < len(to_verify) - 1:
+            time.sleep(3)
 
-    # 건너뛴 주장은 not_checked로 추가
     for claim in skip:
         verified.append(VerifiedClaim(
             **claim.model_dump(),
@@ -240,5 +152,5 @@ def verify_all_claims(claims: list[ClassifiedClaim]) -> list[VerifiedClaim]:
         ))
 
     total_cost = sum(c.cost_usd for c in verified)
-    logger.info(f"검증 완료. 도서API: {book_hits}건, web_search: {web_hits}건, 총 비용: ${total_cost:.4f}")
+    logger.info(f"검증 완료. 총 비용: ${total_cost:.4f}")
     return verified
