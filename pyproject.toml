@@ -1,0 +1,22 @@
+[project]
+name = "aibook-verify"
+version = "0.1.0"
+description = "AI 책 검증 시스템 - 환각(hallucination) 자동 검출"
+requires-python = ">=3.11"
+dependencies = [
+    "anthropic>=0.49.0",
+    "pydantic>=2.0",
+    "typer>=0.9.0",
+    "rich>=13.0",
+    "python-dotenv>=1.0",
+]
+
+[project.scripts]
+verifier = "verifier.cli:app"
+
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]

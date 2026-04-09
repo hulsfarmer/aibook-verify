@@ -1,0 +1,12 @@
+.env
+__pycache__/
+*.pyc
+data/verification.db
+data/logs/
+data/reports/
+data/input/
+.venv/
+*.egg-info/
+dist/
+build/
+.DS_Store
